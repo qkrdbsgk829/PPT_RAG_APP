@@ -1,0 +1,12 @@
+# 로컬 개발용 Neo4j (운영은 Neo4j Aura 사용)
+#   docker compose up -d   ->  http://localhost:7474  /  bolt://localhost:7687
+services:
+  neo4j:
+    image: neo4j:5-community
+    ports: ["7474:7474", "7687:7687"]
+    environment:
+      NEO4J_AUTH: neo4j/${NEO4J_PASSWORD:-changeme123}
+      NEO4J_PLUGINS: '["apoc"]'
+    volumes:
+      - ./.neo4j/data:/data
+      - ./.neo4j/logs:/logs
