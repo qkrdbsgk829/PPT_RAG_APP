@@ -5,3 +5,6 @@ __pycache__/
 *.pyc
 
 conversation_memory.json
+workspace/
+.neo4j/
+.models/

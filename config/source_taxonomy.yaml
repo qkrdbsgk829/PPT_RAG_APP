@@ -1,0 +1,168 @@
+# ============================================================
+# 업로드 자료 분류 체계 (Source Taxonomy)
+# ------------------------------------------------------------
+# 업로드 파일은 서로 독립인 4개 축으로 분류한다.
+#   1) format      : 파일 형식 -> 파서/청킹 전략 결정 (자동 판별)
+#   2) category    : 자료 종류 -> 저장 폴더/그래프 연결 결정 (LLM 제안 + HITL 확정)
+#   3) phase       : 프로젝트 단계 -> 언제의 정보인지 (LLM 제안 + HITL 확정)
+#   4) sensitivity : 보안 등급 -> 다른 프로젝트로 승격 가능 여부 (HITL 확정)
+# 이 파일을 수정하면 분류 체계를 바꿀 수 있다. code 값은 바꾸지 말 것(DB 키로 사용).
+# ============================================================
+
+version: 1
+
+# ------------------------------------------------------------
+# 1) 파일 형식 (처리 우선순위 순)
+# ------------------------------------------------------------
+formats:
+  - code: PPTX
+    priority: 1
+    extensions: [.pptx, .ppt]
+    parser: pptx            # python-pptx: 슬라이드 텍스트/표/노트
+    chunk_unit: slide       # 슬라이드 1장 = 기본 청크 (노트 포함)
+    locator: "slide:{n}"
+    vision: optional        # 도식 위주 슬라이드는 이미지 렌더링 후 Claude Vision 설명 추가
+  - code: XLSX
+    priority: 2
+    extensions: [.xlsx, .xlsm, .xls, .csv]
+    parser: xlsx            # openpyxl/pandas: 시트 -> 표 영역 탐지
+    chunk_unit: table_block # 헤더 + N행 묶음, 시트별 요약 청크 1개 추가
+    locator: "sheet:{name}!{range}"
+    vision: none
+  - code: DOCX
+    priority: 3
+    extensions: [.docx, .doc]
+    parser: docx            # python-docx: 제목(Heading) 계층 기준 분할
+    chunk_unit: section
+    locator: "heading:{path}"
+    vision: none
+  - code: PDF
+    priority: 4
+    extensions: [.pdf]
+    parser: pdf             # 텍스트 PDF는 페이지 텍스트, 스캔/도식 PDF는 Claude PDF 입력
+    chunk_unit: page
+    locator: "page:{n}"
+    vision: auto            # 페이지 텍스트가 거의 없으면 자동으로 vision 처리
+  - code: IMAGE
+    priority: 5
+    extensions: [.png, .jpg, .jpeg, .webp, .gif]
+    parser: image           # Claude Vision: OCR 텍스트 + 도식/화이트보드 설명
+    chunk_unit: image
+    locator: "image"
+    vision: required
+  - code: NOTE
+    priority: 0
+    extensions: [.md, .txt]
+    parser: text            # 앱에서 직접 작성한 진행 메모 / 텍스트 파일
+    chunk_unit: paragraph
+    locator: "para:{n}"
+    vision: none
+
+# ------------------------------------------------------------
+# 2) 자료 종류 (category) -> 기본 저장 폴더
+# ------------------------------------------------------------
+categories:
+  - code: REQ
+    name: 요구사항·RFP
+    description: 고객 요청서, RFP, 과업지시서, 요구사항 정의서
+    folder: 01_brief
+    keywords: [RFP, 제안요청, 요구사항, 과업, 요청서, SOW, 입찰]
+    typical_formats: [PDF, DOCX, PPTX]
+    default_phase: PRE
+  - code: REF
+    name: 배경·참고자료
+    description: 고객 내부 현황자료, 기존 보고서, 조직/시스템 현황
+    folder: 01_brief
+    keywords: [현황, 참고, 배경, 기존, 소개, 조직도, as-is, asis]
+    typical_formats: [PDF, PPTX, DOCX]
+    default_phase: PRE
+  - code: RSH
+    name: 시장·경쟁 조사
+    description: 시장 동향, 경쟁사/벤치마킹, 산업 리포트, 기사
+    folder: 02_research
+    keywords: [시장, 경쟁, 벤치마크, 벤치마킹, 동향, 트렌드, 리서치, 조사, 기사, 리포트]
+    typical_formats: [PDF, PPTX, IMAGE]
+    default_phase: ANALYSIS
+  - code: TEC
+    name: 기술 자료
+    description: 기술 백서, 솔루션 소개서, 아키텍처 문서, 벤더 자료
+    folder: 02_research
+    keywords: [기술, 아키텍처, 백서, 솔루션, 시스템, 매뉴얼, 가이드, 스펙, 사양]
+    typical_formats: [PDF, PPTX, DOCX]
+    default_phase: ANALYSIS
+  - code: DAT
+    name: 데이터·수치
+    description: 원천 데이터, 통계, 재무/KPI 수치, 설문 결과
+    folder: 02_research
+    keywords: [데이터, 통계, 수치, 실적, KPI, 매출, 설문, raw, 원천]
+    typical_formats: [XLSX]
+    default_phase: ANALYSIS
+  - code: PLN
+    name: 계획·일정
+    description: WBS, 일정표, 투입 계획, 이슈/리스크 관리대장
+    folder: 03_working
+    keywords: [WBS, 일정, 계획, 마일스톤, 리스크, 이슈, 투입, 착수]
+    typical_formats: [XLSX, PPTX]
+    default_phase: PRE
+  - code: WIP
+    name: 작업 초안
+    description: 진행 중인 분석/설계 산출물 초안 (버전 관리 대상)
+    folder: 03_working
+    keywords: [초안, draft, 작업, 검토용, 분석, 설계, 작성중, wip]
+    typical_formats: [PPTX, DOCX, XLSX]
+    default_phase: DESIGN
+  - code: MTG
+    name: 회의록·인터뷰
+    description: 회의록, 인터뷰 노트, 워크숍 결과, 화이트보드 사진
+    folder: 04_meetings
+    keywords: [회의, 회의록, 미팅, 인터뷰, 워크숍, 면담, meeting, minutes, 메모]
+    typical_formats: [DOCX, PDF, IMAGE]
+    default_phase: null      # 업로드 시점의 현재 단계를 따름
+  - code: DLV
+    name: 최종 산출물
+    description: 최종 보고서, 제안서, 중간/최종 보고 자료
+    folder: 05_deliverables
+    keywords: [최종, 보고서, 제안서, 중간보고, 최종보고, 산출물, final, 결과보고]
+    typical_formats: [PPTX, PDF, DOCX]
+    default_phase: null
+  - code: ETC
+    name: 기타
+    description: 위 분류에 해당하지 않는 자료 (검토 시 재분류 권장)
+    folder: 00_inbox
+    keywords: []
+    typical_formats: []
+    default_phase: null
+
+# ------------------------------------------------------------
+# 3) 프로젝트 단계 (phase)
+# ------------------------------------------------------------
+phases:
+  - {code: PRE,      name: 착수 전,  order: 0}
+  - {code: ANALYSIS, name: 현황 분석, order: 1}
+  - {code: DESIGN,   name: 설계·전략, order: 2}
+  - {code: EXECUTE,  name: 실행·구축, order: 3}
+  - {code: CLOSE,    name: 종료·회고, order: 4}
+
+# ------------------------------------------------------------
+# 4) 보안 등급 (sensitivity)
+# ------------------------------------------------------------
+sensitivities:
+  - {code: PUBLIC,       name: 공개,   promotable: true}
+  - {code: INTERNAL,     name: 내부,   promotable: true}    # Global 승격 시 일반화 검토
+  - {code: CONFIDENTIAL, name: 대외비, promotable: false}   # 다른 프로젝트로 승격 불가
+
+# ------------------------------------------------------------
+# 프로젝트 폴더 레이아웃
+# ------------------------------------------------------------
+project_folders:
+  - 00_inbox
+  - 01_brief
+  - 02_research
+  - 03_working
+  - 04_meetings
+  - 05_deliverables
+  - 99_archive        # SUPERSEDES로 대체된 이전 버전
+  - .derived          # 파싱 결과·청크·렌더링 이미지 (재생성 가능, 백업 불필요)
+
+# 파일명 정규화 규칙: {date}_{category}_{title}_v{version}{ext}
+filename_pattern: "{date:%Y%m%d}_{category}_{title}_v{version}{ext}"

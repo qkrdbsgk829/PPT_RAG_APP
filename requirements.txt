@@ -1,10 +1,18 @@
 streamlit>=1.50.0
 streamlit-agraph==0.0.45
-openai>=1.59.7
+anthropic>=2.23.0
+fastembed>=0.10.0       # 로컬 임베딩 (기본값, API 키 불필요)
+openai>=1.59.7          # 선택: EMBEDDING_PROVIDER=openai 일 때만 사용
 python-dotenv>=1.0.1
+pyyaml>=6.0
 numpy>=2.2.0
 tqdm>=4.66.5
 langgraph>=0.2.74
 tavily-python>=0.5.0
 neo4j>=5.27.0
 pillow>=12.0.0
+# 자료 파싱
+python-pptx>=1.0.2
+openpyxl>=3.1.5
+python-docx>=1.2.0
+pypdf>=7.4.2

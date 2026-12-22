@@ -1,0 +1,74 @@
+# ============================================================
+# Core Graph Schema — 시스템이 고정하는 뼈대 (HITL 대상 아님)
+# 도메인 노드/엣지(Technology, Vendor, ENABLES ...)는 프로젝트마다
+# LLM이 제안 -> 사용자가 승인한 SchemaType 노드로 Neo4j에 저장된다.
+# ============================================================
+version: 1
+
+nodes:
+  Project:
+    desc: 프로젝트
+    props: [id, name, description, goal, domain, status, start_date, end_date, current_phase]
+  Phase:
+    desc: 프로젝트 단계 인스턴스 (taxonomy.phases 기반)
+    props: [id, project_id, code, name, order, start_date, end_date]
+  Source:
+    desc: 업로드 파일 1개 (버전마다 별도 노드)
+    props: [id, project_id, title, format, category, phase, sensitivity,
+            path, original_name, content_hash, version, context_note, summary, uploaded_at, status]
+  Chunk:
+    desc: 검색 단위
+    props: [id, project_id, source_id, seq, locator, modality, text, embedding]
+  Entity:
+    desc: 도메인 개념. type 속성 = 승인된 SchemaType 이름 (보조 라벨로도 부여)
+    props: [id, project_id, type, name, aliases, aliases_text, description, status, confidence]
+  GlobalConcept:
+    desc: 프로젝트 간 공유되는 정규화 개념 (project_id = _global)
+    props: [id, name, aliases, description]
+  Insight:
+    desc: Claude 또는 사용자가 만든 인사이트
+    props: [id, project_id, title, summary, kind, confidence, created_by, status, scope]
+  Decision:
+    desc: 의사결정 기록
+    props: [id, project_id, title, decision, rationale, decided_at, status]
+  SchemaType:
+    desc: 도메인 노드/엣지 타입 정의 (Schema Registry)
+    props: [id, project_id, kind, name, description, properties, examples, version, status]
+  Proposal:
+    desc: HITL 검토 항목 (모든 LLM 제안은 여기부터)
+    props: [id, project_id, kind, status, payload, confidence, rationale, created_at,
+            decided_at, decided_by, decision_note]
+  ReviewRule:
+    desc: '"이 규칙 기억하기" — 반복 결정을 자동 승인'
+    props: [id, project_id, kind, condition, action, created_at]
+  AuditEvent:
+    desc: 모든 변경 이력
+    props: [id, project_id, action, target_id, actor, before, after, at]
+
+relationships:
+  HAS_PHASE:     {from: Project, to: Phase}
+  HAS_SOURCE:    {from: Project, to: Source}
+  IN_PHASE:      {from: Source, to: Phase}
+  HAS_CHUNK:     {from: Source, to: Chunk}
+  NEXT:          {from: Chunk, to: Chunk, desc: 문서 내 순서}
+  SUPERSEDES:    {from: Source, to: Source, desc: 새 버전 -> 이전 버전}
+  MENTIONS:      {from: Chunk, to: Entity, props: [confidence]}
+  INSTANCE_OF:   {from: Entity, to: GlobalConcept}
+  DERIVED_FROM:  {from: [Insight, Decision], to: [Chunk, Entity, Source]}
+  ABOUT:         {from: [Insight, Decision], to: [Entity, Project]}
+  REUSES:        {from: Project, to: [Insight, GlobalConcept]}
+  DEFINES_TYPE:  {from: Project, to: SchemaType}
+  TARGETS:       {from: Proposal, to: "*", desc: 제안 대상}
+  RESULTED_IN:   {from: Proposal, to: "*", desc: 승인 결과로 생성/변경된 노드}
+  # 도메인 관계(Entity -> Entity)는 승인된 SchemaType(kind=EDGE)의 name을 관계 타입으로 사용
+
+proposal_kinds:
+  - FILE_CLASSIFICATION   # 프로젝트/카테고리/단계/보안등급/파일명
+  - CONTEXT_NOTE          # "이 파일은 ~ 맥락의 자료다"
+  - SCHEMA_TYPE           # 새 노드/엣지 타입
+  - ENTITY                # 엔티티 생성 / 기존 엔티티 병합
+  - RELATION              # 엔티티 간 관계
+  - GLOBAL_LINK           # Entity -> GlobalConcept 연결
+  - INSIGHT               # 인사이트 저장
+  - BRIEF_UPDATE          # 프로젝트 브리프 갱신
+  - PROMOTION             # 인사이트/개념 Global 승격

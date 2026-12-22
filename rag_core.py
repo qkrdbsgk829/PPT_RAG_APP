@@ -7,32 +7,30 @@
 #
 # 기능:
 # - 3개 PPT 청크 통합
-# - OpenAI 임베딩 생성/저장
+# - 임베딩: core/embedding.py (기본 로컬 모델, OpenAI 선택 가능 - Claude는 임베딩 API 미제공)
 # - 질문 임베딩
 # - Cosine Similarity 기반 Top-K 검색
-# - GPT 답변 생성
+# - Claude 답변 생성 (core/llm.py)
 # ============================================================
 
-# !pip install openai numpy pandas tqdm
+# !pip install -r requirements.txt
 
 import os
+import re
 import json
+from functools import lru_cache
+
 import numpy as np
-from tqdm import tqdm
-from openai import OpenAI
 from dotenv import load_dotenv
+
+from core import embedding as emb
+from core.llm import chat as llm_chat, parse_json
 
 load_dotenv()
 
 # ============================================================
 # 0. 설정
 # ============================================================
-
-OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
-
-client = OpenAI(
-    api_key=OPENAI_API_KEY
-)
 
 PPT_FOLDERS = {
     "PPT 1": "./data/PPT자료1",
@@ -42,10 +40,14 @@ PPT_FOLDERS = {
 
 CHUNK_FILE_NAME = "chunks.json"
 
-EMBEDDING_MODEL = "text-embedding-3-small"
-CHAT_MODEL = "gpt-4.1-mini"
 
-EMBEDDING_SAVE_PATH = "./ppt_1_2_3_embeddings.json"
+# Neo4j를 쓸 수 없을 때만 쓰는 JSON 검색용 임베딩 캐시.
+# OpenAI 임베딩은 기존 파일을 그대로 쓰고, 다른 모델은 모델별 파일을 따로 만든다.
+if emb.signature() == "openai:text-embedding-3-small":
+    EMBEDDING_SAVE_PATH = "./ppt_1_2_3_embeddings.json"
+else:
+    _slug = re.sub(r"[^A-Za-z0-9]+", "-", emb.signature()).strip("-").lower()
+    EMBEDDING_SAVE_PATH = f"./.models/ppt_1_2_3_embeddings.{_slug}.json"
 
 
 # ============================================================
@@ -140,11 +142,8 @@ all_chunks = load_all_chunks()
 # ============================================================
 
 def get_embedding(text):
-    response = client.embeddings.create(
-        model=EMBEDDING_MODEL,
-        input=text
-    )
-    return response.data[0].embedding
+    """질문 임베딩 (core/embedding.py 설정을 따른다)."""
+    return emb.embed_query(text)
 
 
 def build_or_load_embeddings(all_chunks):
@@ -169,26 +168,23 @@ def build_or_load_embeddings(all_chunks):
     if not all_chunks:
         raise ValueError("all_chunks가 비어 있습니다. chunks.json 로드 경로를 확인하세요.")
 
-    # 3. 새 임베딩 생성
-    embedded_chunks = []
+    # 3. 새 임베딩 생성 (문서용 임베딩)
+    targets = [c for c in all_chunks if c.get("text", "").strip()]
+    vectors = emb.embed_passages([c["text"] for c in targets])
 
-    for chunk in tqdm(all_chunks):
-        text = chunk.get("text", "")
-
-        if not text.strip():
-            continue
-
-        embedding = get_embedding(text)
-
-        embedded_chunks.append({
+    embedded_chunks = [
+        {
             "chunk_id": chunk.get("chunk_id", ""),
             "document": chunk.get("document", ""),
-            "text": text,
+            "text": chunk["text"],
             "metadata": chunk.get("metadata", {}),
-            "embedding": embedding
-        })
+            "embedding": vector,
+        }
+        for chunk, vector in zip(targets, vectors)
+    ]
 
     # 4. 저장
+    os.makedirs(os.path.dirname(EMBEDDING_SAVE_PATH) or ".", exist_ok=True)
     save_json(embedded_chunks, EMBEDDING_SAVE_PATH)
 
     print(f"\n임베딩 저장 완료: {EMBEDDING_SAVE_PATH}")
@@ -197,18 +193,36 @@ def build_or_load_embeddings(all_chunks):
     return embedded_chunks
 
 
-embedded_chunks = build_or_load_embeddings(all_chunks)
+@lru_cache(maxsize=1)
+def _json_index():
+    """JSON 대체 검색용 임베딩. Neo4j 검색이 실패할 때 처음 한 번만 만든다."""
+    return build_or_load_embeddings(all_chunks)
 
 # ============================================================
 # 4. 검색 함수
 # ============================================================
 
-def retrieve_chunks(query, top_k=5):
+RETRIEVAL_BACKEND = os.getenv("RETRIEVAL_BACKEND", "neo4j")  # neo4j | json
+
+
+def retrieve_chunks(query, top_k=5, project_id=None):
     query_embedding = get_embedding(query)
 
+    if RETRIEVAL_BACKEND == "neo4j":
+        try:
+            from core.retrieval.vector import search_chunks
+            return search_chunks(query_embedding, top_k=top_k, project_id=project_id)
+        except Exception as e:
+            # Neo4j 접속 불가 시 기존 JSON 임베딩 검색으로 대체
+            print(f"[경고] Neo4j 검색 실패 → JSON 검색으로 대체: {type(e).__name__}: {e}")
+
+    return _retrieve_chunks_json(query_embedding, top_k)
+
+
+def _retrieve_chunks_json(query_embedding, top_k=5):
     results = []
 
-    for chunk in embedded_chunks:
+    for chunk in _json_index():
         score = cosine_similarity(query_embedding, chunk["embedding"])
 
         results.append({
@@ -271,16 +285,9 @@ def generate_answer(query, top_k=5):
 위 검색 근거만 사용해서 답변해줘.
 """
 
-    response = client.chat.completions.create(
-        model=CHAT_MODEL,
-        temperature=0.35,
-        messages=[
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt}
-        ]
-    )
+    llm_text = llm_chat(system_prompt, user_prompt, task="answer")
 
-    answer = response.choices[0].message.content
+    answer = llm_text
 
     return answer, retrieved_chunks
 
@@ -297,7 +304,7 @@ def generate_answer(query, top_k=5):
 # - 기본 RAG 코드가 먼저 실행되어 있어야 함
 # - retrieve_chunks(question, top_k=5)
 # - client
-# - CHAT_MODEL
+# - LLM: core.config.LLM_TASKS (Claude)
 # 위 3개가 이미 정의되어 있어야 함
 # ============================================================
 
@@ -331,13 +338,7 @@ else:
 
 def safe_json_loads(raw: str, fallback: dict):
     try:
-        raw = raw.strip()
-
-        if raw.startswith("```"):
-            raw = raw.replace("```json", "").replace("```", "").strip()
-
-        return json.loads(raw)
-
+        return parse_json(raw)
     except Exception:
         return fallback
 
@@ -531,16 +532,9 @@ def orchestrate_question_node(state: IntegratedRAGState):
 위 정보를 바탕으로 질문을 오케스트레이션해줘.
 """
 
-    response = client.chat.completions.create(
-        model=CHAT_MODEL,
-        temperature=0,
-        messages=[
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt}
-        ]
-    )
+    llm_text = llm_chat(system_prompt, user_prompt, task="route")
 
-    raw = response.choices[0].message.content
+    raw = llm_text
 
     parsed = safe_json_loads(
         raw,
@@ -614,16 +608,9 @@ def extract_required_conditions_node(state: IntegratedRAGState):
 위 질문에서 내부자료 검색 시 반드시 만족해야 하는 조건을 추출해줘.
 """
 
-    response = client.chat.completions.create(
-        model=CHAT_MODEL,
-        temperature=0,
-        messages=[
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt}
-        ]
-    )
+    llm_text = llm_chat(system_prompt, user_prompt, task="route")
 
-    raw = response.choices[0].message.content
+    raw = llm_text
 
     parsed = safe_json_loads(
         raw,
@@ -735,16 +722,9 @@ def grade_retrieval_node(state: IntegratedRAGState):
 위 검색 결과가 사용자 질문의 필수 조건을 만족하는지 평가해줘.
 """
 
-    response = client.chat.completions.create(
-        model=CHAT_MODEL,
-        temperature=0,
-        messages=[
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt}
-        ]
-    )
+    llm_text = llm_chat(system_prompt, user_prompt, task="route")
 
-    raw = response.choices[0].message.content
+    raw = llm_text
 
     parsed = safe_json_loads(
         raw,
@@ -818,17 +798,10 @@ def rewrite_question_node(state: IntegratedRAGState):
 위 질문을 내부 자료 검색에 적합하게 다시 작성해줘.
 """
 
-    response = client.chat.completions.create(
-        model=CHAT_MODEL,
-        temperature=0,
-        messages=[
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt}
-        ]
-    )
+    llm_text = llm_chat(system_prompt, user_prompt, task="route")
 
     return {
-        "search_question": response.choices[0].message.content.strip(),
+        "search_question": llm_text.strip(),
         "corrected": True
     }
 
@@ -844,7 +817,7 @@ def ask_web_permission_node(state: IntegratedRAGState):
     }
 
 # ============================================================
-# 11-A. OpenAI LLM 기반 웹 검색 전략 생성
+# 11-A. Claude 기반 웹 검색 전략 생성
 # ============================================================
 
 def plan_web_search_with_llm(question: str):
@@ -886,16 +859,9 @@ def plan_web_search_with_llm(question: str):
 위 질문에 대한 웹 검색 전략을 만들어줘.
 """
 
-    response = client.chat.completions.create(
-        model=CHAT_MODEL,
-        temperature=0,
-        messages=[
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt}
-        ]
-    )
+    llm_text = llm_chat(system_prompt, user_prompt, task="route")
 
-    raw = response.choices[0].message.content
+    raw = llm_text
 
     return safe_json_loads(
         raw,
@@ -1125,16 +1091,9 @@ def analyze_web_results_node(state: IntegratedRAGState):
 검색 결과를 분석해줘.
 """
 
-    response = client.chat.completions.create(
-        model=CHAT_MODEL,
-        temperature=0,
-        messages=[
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt}
-        ]
-    )
+    llm_text = llm_chat(system_prompt, user_prompt, task="answer")
 
-    raw = response.choices[0].message.content
+    raw = llm_text
 
     parsed = safe_json_loads(
         raw,
@@ -1286,16 +1245,9 @@ def generate_node(state: IntegratedRAGState):
 단순 요약으로 끝내지 말고, 내부자료와 외부자료의 연결점, 차이점, 프로젝트 적용 시사점, 실행과제까지 포함해서 심층적으로 작성해줘.
 """
 
-    response = client.chat.completions.create(
-        model=CHAT_MODEL,
-        temperature=0.2,
-        messages=[
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt}
-        ]
-    )
+    llm_text = llm_chat(system_prompt, user_prompt, task="answer")
 
-    answer = response.choices[0].message.content or ""
+    answer = llm_text or ""
     if not answer.strip():
         answer = "답변 생성 결과가 비어 있습니다. 검색 근거 또는 질문을 확인해 주세요."
 
@@ -1386,16 +1338,9 @@ def consultant_agent_node(state: IntegratedRAGState):
 특히 사용자가 요구한 부족점/해결법/조직 변화관리/자동화 도구 관점을 구체적으로 보완해줘.
 """
 
-    response = client.chat.completions.create(
-        model=CHAT_MODEL,
-        temperature=0.35,
-        messages=[
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt}
-        ]
-    )
+    llm_text = llm_chat(system_prompt, user_prompt, task="consult")
 
-    answer = response.choices[0].message.content or ""
+    answer = llm_text or ""
     if not answer.strip():
         answer = "심층 분석 답변 생성 결과가 비어 있습니다. 직전 답변 또는 질문을 조금 더 구체화해 주세요."
 
@@ -1467,16 +1412,9 @@ def generate_direct_node(state: IntegratedRAGState):
 사용자가 바로 보고서나 발표자료에 활용할 수 있도록 논리와 문장을 충분히 다듬어줘.
 """
 
-    response = client.chat.completions.create(
-        model=CHAT_MODEL,
-        temperature=0.35,
-        messages=[
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt}
-        ]
-    )
+    llm_text = llm_chat(system_prompt, user_prompt, task="answer")
 
-    answer = response.choices[0].message.content or ""
+    answer = llm_text or ""
     if not answer.strip():
         answer = "답변 생성 결과가 비어 있습니다. 질문을 조금 더 구체화해서 다시 시도해 주세요."
 
